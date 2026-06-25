@@ -170,19 +170,24 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         padding: const EdgeInsets.all(16),
         child: Column(
           children: [
-            GlassCard(
-              child: Row(
-                children: [
-                  const Icon(Icons.waving_hand, color: Colors.amber),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text('Welcome, ${user?.username ?? 'Guest'}'),
-                  ),
-                ],
+            _HomeFadeIn(
+              delay: Duration.zero,
+              child: GlassCard(
+                child: Row(
+                  children: [
+                    const Icon(Icons.waving_hand, color: Colors.amber),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text('Welcome, ${user?.username ?? 'Guest'}'),
+                    ),
+                  ],
+                ),
               ),
             ),
             const SizedBox(height: 16),
-            GlassCard(
+            _HomeFadeIn(
+              delay: const Duration(milliseconds: 120),
+              child: GlassCard(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -238,10 +243,39 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   ),
                 ],
               ),
+              ),
             ),
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Simple staggered fade + slide-up entrance used for the home screen's
+/// top-level cards so they don't all pop in at once.
+class _HomeFadeIn extends StatelessWidget {
+  const _HomeFadeIn({required this.child, this.delay = Duration.zero});
+
+  final Widget child;
+  final Duration delay;
+
+  @override
+  Widget build(BuildContext context) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: Duration(milliseconds: 450 + delay.inMilliseconds),
+      curve: Curves.easeOutCubic,
+      builder: (context, value, child) {
+        return Opacity(
+          opacity: value.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, (1 - value) * 18),
+            child: child,
+          ),
+        );
+      },
+      child: child,
     );
   }
 }

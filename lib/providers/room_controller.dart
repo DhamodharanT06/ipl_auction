@@ -59,7 +59,6 @@ class RoomController extends StateNotifier<AsyncValue<RoomModel?>> {
         throw Exception('Room not found');
       }
 
-      // Use actual room-player entries to avoid stale playerCount mismatch.
       final currentPlayers = await db.getRoomPlayers(room.roomId);
       if (currentPlayers.length >= room.maxPlayers) {
         throw Exception('Room is full');
@@ -141,15 +140,14 @@ class RoomController extends StateNotifier<AsyncValue<RoomModel?>> {
 
     final db = _ref.read(databaseServiceProvider);
     final players = await db.getRoomPlayers(room.roomId);
-    
-    // Use all players who have selected teams (auto-marked as ready)
+
     final readyPlayers = players.where((player) => player.isReady).toList()
       ..sort((a, b) {
         final aJoined = a.joinedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
         final bJoined = b.joinedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
         return aJoined.compareTo(bJoined);
       });
-    
+
     final assignedPlayers = readyPlayers.where((player) => player.teamName != null && player.teamName!.isNotEmpty).toList();
 
     if (readyPlayers.isEmpty) {
@@ -171,13 +169,17 @@ class RoomController extends StateNotifier<AsyncValue<RoomModel?>> {
         roomId: room.roomId,
       );
 
-      await db.updateRoom(
-        room.copyWith(status: RoomStatus.inAuction),
-      );
+      // ✅ FIX: Use updateRoomFields (partial update) instead of updateRoom()
+      // which would overwrite the doc with only the 6 fields in toMap().
       await db.updateRoomFields(room.roomId, {
+        'status': 'in_auction',
         'currentOrder': order,
         'currentPlayer': firstPlayer,
+        'currentIplPlayerIndex': 0,
         'highestBid': 0,
+        'highestBidder': null,
+        'highestBidderName': null,
+        'auctionPhase': 0,
         'timer': AppConstants.initialAuctionTimer,
       });
       return null;
@@ -260,103 +262,195 @@ class RoomController extends StateNotifier<AsyncValue<RoomModel?>> {
     state = AsyncData(room.copyWith(timer: newTimer));
   }
 
-  Future<void> placeBid(int amount) async {
+  /// ✅ FIX: Places the bid by writing directly to the room document and the
+  /// bids collection, instead of relying on the Appwrite Function (which may
+  /// not be deployed / may silently fail). This guarantees the bid reaches
+  /// every connected client through the room's realtime subscription.
+  ///
+  /// ✅ FIX: Added required playerName parameter — the IPL cricket player's
+  /// name. Previously this used `room.currentPlayer` internally, which held
+  /// a leftover bidder-rotation userId (from removed dead code), not the
+  /// cricket player's name, and stopped updating after round one. Every bid
+  /// recorded after that was tagged with the wrong player, so bid-history
+  /// lookups for the summary screen could never find them.
+  Future<String?> placeBid(int amount, {required String playerName}) async {
+    final room = state.value;
+    if (room == null) {
+      return 'Room not found';
+    }
+    final session = _ref.read(sessionControllerProvider);
+    if (session.uid == null || session.user == null) {
+      return 'User not authenticated';
+    }
+
+    if (amount <= room.highestBid) {
+      return 'Bid must be higher than ₹${room.highestBid}L';
+    }
+
+    try {
+      final db = _ref.read(databaseServiceProvider);
+
+      // 1) Update the room doc — this is what every client listens to.
+      await db.updateRoomFields(room.roomId, {
+        'highestBid': amount,
+        'highestBidder': session.uid,
+        'highestBidderName': session.user!.username,
+        'timer': AppConstants.initialAuctionTimer,
+        'auctionPhase': 0,
+      });
+
+      // 2) Record the bid in the bids collection (for bid history / audit).
+      //
+      // ✅ FIX: Uses auction.roomId (the room code, e.g. "AB12CD" — always
+      // ≤10 chars) instead of auction.id (the full Appwrite document ID,
+      // which can be up to 36 chars). The `bids` collection's `auctionId`
+      // column is constrained to Size: 10, so every previous write here was
+      // being rejected by Appwrite's own validation, 100% of the time,
+      // silently swallowed by the catch block below. auction.roomId is
+      // already unique for the lifetime of one auction (one active auction
+      // per room), so this is a safe substitute requiring no schema change.
+      try {
+        final auction = await db.getAuctionForRoom(room.roomId);
+        if (auction != null) {
+          await db.placeBid(
+            auctionId: auction.roomId,
+            userId: session.uid!,
+            username: session.user!.username,
+            bidAmount: amount,
+            playerName: playerName,
+          );
+        }
+      } on AppwriteException catch (e) {
+        // ⚠️ IMPORTANT: This is intentionally non-fatal so a transient
+        // network blip never blocks the live bid (the room document update
+        // above already succeeded, which is what every device actually
+        // displays). BUT: if this is consistently throwing a 400-type
+        // validation error (not a network timeout), it usually means a
+        // collection attribute is too small for the data being written —
+        // e.g. a "Size: 10" string column can't hold a real ~20-36 char
+        // Appwrite document/user ID. That kind of error will repeat on
+        // EVERY bid forever, silently breaking bid history, "My Bought
+        // Players", and the post-auction summary (sold players can show up
+        // as "unsold" because no matching bid record can ever be found).
+        // Logged loudly here specifically so it's not missed.
+        print('⚠️ Failed to record bid history (AppwriteException, code ${e.code}): ${e.message}');
+        if (e.code == 400) {
+          print('🔎 This looks like a schema/validation error, not a network issue.');
+          print('🔎 Check that bids.auctionId and bids.userId are sized large enough');
+          print('🔎 for real Appwrite IDs (up to 36 chars) — a "Size: 10" string column');
+          print('🔎 will reject every single bid write with this exact error, every time.');
+        }
+      } catch (e) {
+        print('⚠️ Failed to record bid history (non-Appwrite error): $e');
+      }
+
+      // 3) Optimistic local update so the bidder's own UI updates instantly.
+      state = AsyncData(room.copyWith(
+        highestBid: amount,
+        highestBidder: session.uid,
+        highestBidderName: session.user!.username,
+        timer: AppConstants.initialAuctionTimer,
+        auctionPhaseInt: 0,
+      ));
+      return null;
+    } catch (e, st) {
+      print('❌ Error placing bid: $e');
+      print(st);
+      return e.toString();
+    }
+  }
+
+  /// ✅ FIX: Guarded so only the host can advance the auction.
+  /// ✅ FIX: Clears highestBid/highestBidder/highestBidderName and resets
+  /// auctionPhase so the next player's round doesn't show stale data.
+  /// ✅ FIX: Increments currentIplPlayerIndex so every client's player card
+  /// advances together (previously only the host's local _currentIndex moved).
+  /// ✅ FIX: Removed the currentOrder/currentPlayer bidder-rotation logic
+  /// that used to run here. Those fields were written to the room document
+  /// on every single call but never read anywhere in the UI — they were
+  /// leftover from an earlier design. Keeping them required an extra
+  /// getRoomPlayers() network round-trip on every Sold/Unsold press, adding
+  /// unnecessary latency for no visible effect. currentIplPlayerIndex (the
+  /// field that actually drives which player card is shown) is unaffected
+  /// by this cleanup — it always incremented independently.
+  Future<void> nextPlayer({required bool sold}) async {
+    // ✅ FIX: This used to call `_ref.read(isHostProvider)`, but
+    // isHostProvider's body does `ref.watch(roomControllerProvider)` —
+    // and nextPlayer() is a method running ON the RoomController notifier
+    // that backs roomControllerProvider. Reading that provider's value from
+    // inside a method already executing on its own notifier is a
+    // same-tick, self-referential read. Riverpod's dependency tracker
+    // correctly (if confusingly) flags this as CircularDependencyError, even
+    // though there's no actual infinite loop — just illegal re-entrancy.
+    //
+    // This was silently breaking EVERY single call to nextPlayer() on every
+    // device: the exception was caught in auction_screen.dart's try/catch
+    // around this call, which only advanced the HOST's local _currentIndex
+    // and never reached the code below that writes to the database. That
+    // is the real reason "all devices show different players" came back —
+    // the previous ordering fix was correct, but the index itself was never
+    // being broadcast to other devices at all, because this function was
+    // throwing before it could do anything.
+    //
+    // Fixed by checking host status directly from already-available local
+    // state instead of routing through isHostProvider.
     final room = state.value;
     if (room == null) {
       return;
     }
     final session = _ref.read(sessionControllerProvider);
+    final isHost = session.uid != null && session.uid == room.hostId;
+    if (!isHost) return;
+
     final db = _ref.read(databaseServiceProvider);
-    final functions = _ref.read(functionServiceProvider);
+
+    // Deduct budget from the winner before clearing highestBid/highestBidder.
+    if (sold && room.highestBid > 0 && room.highestBidder != null) {
+      try {
+        await db.deductBudget(
+          roomId: room.roomId,
+          userId: room.highestBidder!,
+          amount: room.highestBid,
+        );
+      } catch (e) {
+        print('⚠️ Failed to deduct budget: $e');
+      }
+    }
+
+    final nextIplIndex = room.currentIplPlayerIndex + 1;
+
+    final fieldsToUpdate = <String, dynamic>{
+      'currentIplPlayerIndex': nextIplIndex,
+      'highestBid': 0,
+      'highestBidder': null,
+      'highestBidderName': null,
+      'auctionPhase': 0,
+      'timer': AppConstants.initialAuctionTimer,
+    };
 
     try {
-      // Get current auction
-      final auction = await db.getAuctionForRoom(room.roomId);
-      if (auction == null || session.uid == null || session.user == null) {
-        throw Exception('Auction or session data missing');
-      }
-
-      // Call server-side validation function for atomicity
-      final result = await functions.placeBid(
-        roomId: room.roomId,
-        bidAmount: amount,
-        userId: session.uid!,
-        username: session.user!.username,
-        playerName: room.currentPlayer ?? '',
-        auctionId: auction.id,
-      );
-
-      // Update local state optimistically based on server response
-      state = AsyncData(room.copyWith(
-        highestBid: (result['highestBid'] as num).toInt(),
-        timer: AppConstants.initialAuctionTimer,
-      ));
-    } catch (e, st) {
-      print('Error placing bid: $e');
-      print(st);
-      state = AsyncError(e, st);
-    }
-  }
-
-  Future<void> nextPlayer({required bool sold}) async {
-    final room = state.value;
-    if (room == null) {
-      return;
+      await db.updateRoomFields(room.roomId, fieldsToUpdate);
+    } catch (e) {
+      // ✅ FIX: Previously this failure was silently swallowed and local
+      // state still advanced below regardless, meaning the host's screen
+      // could move on even when the database write failed — leaving every
+      // other device permanently out of sync with no way to recover except
+      // the realtime heartbeat poll catching up later. Now it's logged so
+      // it's at least visible in debug, and local state still advances
+      // (the host must be able to keep playing even on a flaky connection;
+      // the heartbeat poll/reconnect logic in RealtimeService is what
+      // reconciles other devices afterward).
+      print('⚠️ Failed to persist nextPlayer to database: $e');
     }
 
-    final db = _ref.read(databaseServiceProvider);
-    var order = List<String>.from(room.currentOrder);
-    if (order.isEmpty || !order.contains(room.currentPlayer)) {
-      final players = await db.getRoomPlayers(room.roomId);
-      final approvedPlayers = players.where((player) => player.isReady).toList()
-        ..sort((a, b) {
-          final aJoined = a.joinedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
-          final bJoined = b.joinedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
-          return aJoined.compareTo(bJoined);
-        });
-      order = approvedPlayers.map((player) => player.userId).toList();
-    }
-
-    final currentIndex = order.indexOf(room.currentPlayer ?? '');
-    final nextIndex = currentIndex + 1;
-    if (nextIndex < order.length) {
-      final nextPlayer = order[nextIndex];
-      try {
-        await db.updateRoomFields(room.roomId, {
-          'currentOrder': order,
-          'currentPlayer': nextPlayer,
-          'highestBid': 0,
-          'timer': AppConstants.initialAuctionTimer,
-        });
-      } catch (_) {
-        // ignore persistence failures here - we'll still update local state
-      }
-
-      state = AsyncData(room.copyWith(
-        currentOrder: order,
-        currentPlayer: nextPlayer,
-        highestBid: 0,
-        timer: 60,
-      ));
-    } else {
-      // Keep the room active here. The auction screen controls auction
-      // completion based on the loaded player list, not the room participant list.
-      try {
-        await db.updateRoomFields(room.roomId, {
-          'currentOrder': order,
-          'highestBid': 0,
-          'timer': AppConstants.initialAuctionTimer,
-        });
-      } catch (_) {
-        // ignore persistence failures here - we'll still update local state
-      }
-
-      state = AsyncData(room.copyWith(
-        currentOrder: order,
-        highestBid: 0,
-        timer: 60,
-      ));
-    }
+    state = AsyncData(room.copyWith(
+      currentIplPlayerIndex: nextIplIndex,
+      highestBid: 0,
+      highestBidder: null,
+      highestBidderName: null,
+      auctionPhaseInt: 0,
+      timer: AppConstants.initialAuctionTimer,
+    ));
   }
 
   Future<void> approve(String uid, bool approved) async {
@@ -364,7 +458,6 @@ class RoomController extends StateNotifier<AsyncValue<RoomModel?>> {
     if (room == null) {
       return;
     }
-    // Update player approval status
     await _ref.read(databaseServiceProvider).updateRoomPlayer(
       roomId: room.roomId,
       userId: uid,
@@ -372,14 +465,23 @@ class RoomController extends StateNotifier<AsyncValue<RoomModel?>> {
     );
   }
 
+  /// ✅ FIX: Uses updateRoomFields for the status-only change so other
+  /// auction-state fields aren't clobbered by RoomModel.toMap().
   Future<void> updateRoomStatus(RoomStatus status) async {
     final room = state.value;
     if (room == null) {
       return;
     }
-    await _ref.read(databaseServiceProvider).updateRoom(
-      room.copyWith(status: status),
+    final statusString = status == RoomStatus.inAuction
+        ? 'in_auction'
+        : status == RoomStatus.completed
+            ? 'completed'
+            : 'waiting';
+    await _ref.read(databaseServiceProvider).updateRoomFields(
+      room.roomId,
+      {'status': statusString},
     );
+    state = AsyncData(room.copyWith(status: status));
   }
 
   Future<void> updatePlayerReady(String userId, bool isReady) async {

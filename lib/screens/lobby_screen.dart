@@ -23,6 +23,10 @@ class LobbyScreen extends ConsumerStatefulWidget {
 class _LobbyScreenState extends ConsumerState<LobbyScreen> {
   bool _redirectingHome = false;
 
+  // ✅ FIX: Stream created once per room instead of on every build().
+  Stream<List<RoomPlayerModel>>? _playersStream;
+  String? _streamsForRoomId;
+
   void _goHome() {
     if (_redirectingHome || !mounted) {
       return;
@@ -31,6 +35,20 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const HomeScreen()),
       (route) => false,
+    );
+  }
+
+  void _ensureStream(RoomModel room) {
+    if (_streamsForRoomId == room.roomId) return;
+    _streamsForRoomId = room.roomId;
+    // ✅ FIX: Pass roomCode — roomPlayers documents store roomCode in their
+    // `roomId` field, not the room's $id. Without this the filter inside
+    // subscribeToRoomPlayers never matched and the lobby player list never
+    // updated in realtime.
+    _playersStream = ref.read(realtimeServiceProvider).subscribeToRoomPlayers(
+      room.roomId,
+      () => ref.read(databaseServiceProvider).getRoomPlayers(room.roomId),
+      roomCode: room.roomCode,
     );
   }
 
@@ -70,13 +88,12 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
             });
           }
 
+          _ensureStream(room);
+
           final currentUid = ref.watch(sessionControllerProvider.select((state) => state.uid));
 
           return StreamBuilder<List<RoomPlayerModel>>(
-            stream: ref.read(realtimeServiceProvider).subscribeToRoomPlayers(
-              room.roomId,
-              () => ref.read(databaseServiceProvider).getRoomPlayers(room.roomId),
-            ),
+            stream: _playersStream,
             builder: (context, snapshot) {
               final players = snapshot.data ?? const <RoomPlayerModel>[];
               RoomPlayerModel? currentPlayer;
@@ -136,31 +153,58 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
                         child: ListView.separated(
                           itemBuilder: (_, index) {
                             final player = players[index];
-                            return ListTile(
-                              leading: CircleAvatar(
-                                child: Text(
-                                  player.username.isNotEmpty
-                                      ? player.username[0].toUpperCase()
-                                      : '?',
+                            // ✅ NEW: AnimatedContainer smoothly transitions the
+                            // background tint when a player's ready state
+                            // changes, instead of an abrupt rebuild. Using
+                            // AnimatedContainer (not an entrance animation)
+                            // here is deliberate — it only animates the
+                            // property that actually changed, so it won't
+                            // replay on every unrelated list rebuild.
+                            return AnimatedContainer(
+                              duration: const Duration(milliseconds: 300),
+                              curve: Curves.easeOut,
+                              padding: const EdgeInsets.symmetric(horizontal: 4),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                color: player.isReady
+                                    ? Colors.green.withOpacity(0.08)
+                                    : Colors.transparent,
+                              ),
+                              child: ListTile(
+                                leading: CircleAvatar(
+                                  child: Text(
+                                    player.username.isNotEmpty
+                                        ? player.username[0].toUpperCase()
+                                        : '?',
+                                  ),
                                 ),
-                              ),
-                              title: Row(
-                                children: [
-                                  Expanded(child: Text(player.username)),
-                                  if (player.isHost)
-                                    const Padding(
-                                      padding: EdgeInsets.only(left: 8),
-                                      child: Chip(label: Text('HOST')),
-                                    ),
-                                ],
-                              ),
-                              subtitle: Text(
-                                player.teamName == null || player.teamName!.isEmpty
-                                    ? (player.isReady ? 'Ready - no team yet' : 'Waiting')
-                                    : '${player.isReady ? 'Ready' : 'Waiting'} • Team ${player.teamName}',
-                              ),
-                              trailing: Icon(
-                                player.isReady ? Icons.check_circle : Icons.hourglass_empty,
+                                title: Row(
+                                  children: [
+                                    Expanded(child: Text(player.username)),
+                                    if (player.isHost)
+                                      const Padding(
+                                        padding: EdgeInsets.only(left: 8),
+                                        child: Chip(label: Text('HOST')),
+                                      ),
+                                  ],
+                                ),
+                                subtitle: Text(
+                                  player.teamName == null || player.teamName!.isEmpty
+                                      ? (player.isReady ? 'Ready - no team yet' : 'Waiting')
+                                      : '${player.isReady ? 'Ready' : 'Waiting'} • Team ${player.teamName}',
+                                ),
+                                trailing: AnimatedSwitcher(
+                                  duration: const Duration(milliseconds: 250),
+                                  transitionBuilder: (child, animation) => ScaleTransition(
+                                    scale: animation,
+                                    child: child,
+                                  ),
+                                  child: Icon(
+                                    player.isReady ? Icons.check_circle : Icons.hourglass_empty,
+                                    key: ValueKey(player.isReady),
+                                    color: player.isReady ? Colors.green : null,
+                                  ),
+                                ),
                               ),
                             );
                           },
@@ -192,7 +236,6 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
                             label: 'Approve & Start Auction',
                             icon: Icons.play_arrow,
                             onTap: () async {
-                              // Ask host if they want to play or just conduct
                               showDialog(
                                 context: context,
                                 builder: (dialogContext) => AlertDialog(
@@ -206,12 +249,10 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
                                     TextButton(
                                       onPressed: () async {
                                         Navigator.pop(dialogContext);
-                                        // Host wants to conduct only
                                         await ref.read(databaseServiceProvider).updateRoomFields(
                                           room.roomId,
                                           {'hostMode': 'conduct'},
                                         );
-                                        // Proceed to auction
                                         try {
                                           await ref.read(roomControllerProvider.notifier).startAuction(null);
                                         } catch (e) {
@@ -227,12 +268,10 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
                                     TextButton(
                                       onPressed: () async {
                                         Navigator.pop(dialogContext);
-                                        // Host wants to play
                                         await ref.read(databaseServiceProvider).updateRoomFields(
                                           room.roomId,
                                           {'hostMode': 'play'},
                                         );
-                                        // Proceed to auction
                                         try {
                                           await ref.read(roomControllerProvider.notifier).startAuction(null);
                                         } catch (e) {

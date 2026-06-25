@@ -5,7 +5,8 @@ class RoomPlayerModel {
     required this.userId,
     required this.username,
     this.teamName,
-    this.budget = 80,
+    // ✅ FIX: Default was 80, DB writes 1000. Now consistent.
+    this.budget = 1000,
     this.isHost = false,
     this.isReady = false,
     this.teamConfirmed = false,
@@ -27,7 +28,7 @@ class RoomPlayerModel {
 
   factory RoomPlayerModel.fromMap(Map<String, dynamic> map) {
     return RoomPlayerModel(
-      id: map['\$id'] as String? ?? map['id'] as String,
+      id: map['\$id'] as String? ?? map['id'] as String? ?? '',
       roomId: (map['roomId'] ?? '') as String,
       userId: (map['userId'] ?? '') as String,
       username: (map['username'] ?? '') as String,
@@ -41,7 +42,9 @@ class RoomPlayerModel {
           : null,
       updatedAt: map['\$updatedAt'] != null
           ? DateTime.tryParse(map['\$updatedAt'].toString())
-          : (map['updatedAt'] != null ? DateTime.tryParse(map['updatedAt'].toString()) : null),
+          : (map['updatedAt'] != null
+              ? DateTime.tryParse(map['updatedAt'].toString())
+              : null),
     );
   }
 
@@ -55,7 +58,8 @@ class RoomPlayerModel {
       'isHost': isHost,
       'isReady': isReady,
       'teamConfirmed': teamConfirmed,
-      'joinedAt': joinedAt?.toIso8601String() ?? DateTime.now().toIso8601String(),
+      'joinedAt':
+          joinedAt?.toIso8601String() ?? DateTime.now().toIso8601String(),
     };
   }
 

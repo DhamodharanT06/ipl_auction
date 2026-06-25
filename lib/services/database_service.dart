@@ -75,7 +75,7 @@ class DatabaseService {
   }) async {
     final roomCode = _generateRoomCode();
     final now = DateTime.now().toIso8601String();
-    
+
     final roomPayload = {
       'roomCode': roomCode,
       'hostId': hostId,
@@ -97,7 +97,6 @@ class DatabaseService {
       ],
     );
 
-    // Add host as first room player
     final hostPlayerPayload = {
       'roomId': roomCode,
       'userId': hostId,
@@ -172,9 +171,9 @@ class DatabaseService {
     );
   }
 
-  /// Update arbitrary fields on the room document. Useful for quick updates
-  /// like `currentPlayer`, `highestBid`, `timer` without serializing the
-  /// entire `RoomModel` via `toMap()`.
+  /// Update arbitrary fields on the room document. Always prefer this over
+  /// updateRoom() for auction-state changes (highestBid, timer, currentPlayer,
+  /// auctionPhase, etc.) since RoomModel.toMap() only contains core fields.
   Future<void> updateRoomFields(String roomId, Map<String, dynamic> data) async {
     await _databases.updateDocument(
       databaseId: AppwriteEnv.databaseId,
@@ -191,7 +190,6 @@ class DatabaseService {
     required String username,
     required String hostId,
   }) async {
-    // Prevent duplicate room-player entries for retry scenarios.
     final existing = await getRoomPlayer(roomId: roomId, userId: userId);
     if (existing != null) {
       return;
@@ -229,8 +227,6 @@ class DatabaseService {
       rethrow;
     }
 
-    // Best-effort update of cached room playerCount.
-    // Joining should not fail if room update permission is host-only.
     try {
       final room = await getRoom(roomId);
       if (room != null) {
@@ -424,7 +420,6 @@ class DatabaseService {
             throw StateError('That franchise is already taken');
           }
           data['teamName'] = teamName;
-          // Auto-mark as ready when selecting a team
           data['isReady'] = true;
         }
         if (budget != null) data['budget'] = budget;
@@ -457,6 +452,19 @@ class DatabaseService {
       });
       rethrow;
     }
+  }
+
+  // ✅ FIX (new): Deduct budget from a winning bidder after SOLD. Call this
+  // from the auction screen right after a player is marked sold.
+  Future<void> deductBudget({
+    required String roomId,
+    required String userId,
+    required int amount,
+  }) async {
+    final player = await getRoomPlayer(roomId: roomId, userId: userId);
+    if (player == null) return;
+    final newBudget = (player.budget - amount).clamp(0, 999999);
+    await updateRoomPlayer(roomId: roomId, userId: userId, budget: newBudget);
   }
 
   Future<void> assignTeamsRandomly(RoomModel room) async {
@@ -499,7 +507,7 @@ class DatabaseService {
   }) async {
     final now = DateTime.now().toIso8601String();
     final roomCode = await _roomCodeFor(roomId);
-    
+
     final doc = await _databases.createDocument(
       databaseId: AppwriteEnv.databaseId,
       collectionId: AppwriteEnv.auctionsCollectionId,
@@ -575,7 +583,7 @@ class DatabaseService {
     required String playerName,
   }) async {
     final now = DateTime.now().toIso8601String();
-    
+
     await _databases.createDocument(
       databaseId: AppwriteEnv.databaseId,
       collectionId: AppwriteEnv.bidsCollectionId,
@@ -596,38 +604,88 @@ class DatabaseService {
     );
   }
 
+  // ✅ FIX: Paginate through all results instead of relying on Appwrite's
+  // default page size (25 documents). With 100+ players each receiving
+  // several bids over the course of an auction, total bid count can easily
+  // exceed 25 — without pagination, this would silently return only the
+  // most recent 25 bid records and miss every earlier player's bid history
+  // entirely, which would have broken the database-driven "All Players
+  // Table" / "My Bought Players" reconstruction this function feeds.
   Future<List<BidModel>> getBidsForAuction(String auctionId) async {
     try {
-      final response = await _databases.listDocuments(
-        databaseId: AppwriteEnv.databaseId,
-        collectionId: AppwriteEnv.bidsCollectionId,
-        queries: [
+      final allDocs = <BidModel>[];
+      String? lastId;
+      const pageSize = 100;
+
+      while (true) {
+        final queries = [
           Query.equal('auctionId', auctionId),
           Query.orderDesc('timestamp'),
-        ],
-      );
-      return response.documents.map((doc) {
-        return BidModel.fromMap(doc.data..putIfAbsent('\$id', () => doc.$id));
-      }).toList();
+          Query.limit(pageSize),
+        ];
+        if (lastId != null) {
+          queries.add(Query.cursorAfter(lastId));
+        }
+
+        final response = await _databases.listDocuments(
+          databaseId: AppwriteEnv.databaseId,
+          collectionId: AppwriteEnv.bidsCollectionId,
+          queries: queries,
+        );
+
+        if (response.documents.isEmpty) break;
+
+        allDocs.addAll(response.documents.map((doc) {
+          return BidModel.fromMap(doc.data..putIfAbsent('\$id', () => doc.$id));
+        }));
+
+        if (response.documents.length < pageSize) break;
+        lastId = response.documents.last.$id;
+      }
+
+      return allDocs;
     } on AppwriteException {
       return [];
     }
   }
 
+  // ✅ FIX: Same pagination safety as getBidsForAuction above — a single
+  // hotly-contested player could realistically receive more than 25 bids
+  // over a long bidding war.
   Future<List<BidModel>> getBidsForPlayer(String auctionId, String playerName) async {
     try {
-      final response = await _databases.listDocuments(
-        databaseId: AppwriteEnv.databaseId,
-        collectionId: AppwriteEnv.bidsCollectionId,
-        queries: [
+      final allDocs = <BidModel>[];
+      String? lastId;
+      const pageSize = 100;
+
+      while (true) {
+        final queries = [
           Query.equal('auctionId', auctionId),
           Query.equal('playerName', playerName),
           Query.orderDesc('timestamp'),
-        ],
-      );
-      return response.documents.map((doc) {
-        return BidModel.fromMap(doc.data..putIfAbsent('\$id', () => doc.$id));
-      }).toList();
+          Query.limit(pageSize),
+        ];
+        if (lastId != null) {
+          queries.add(Query.cursorAfter(lastId));
+        }
+
+        final response = await _databases.listDocuments(
+          databaseId: AppwriteEnv.databaseId,
+          collectionId: AppwriteEnv.bidsCollectionId,
+          queries: queries,
+        );
+
+        if (response.documents.isEmpty) break;
+
+        allDocs.addAll(response.documents.map((doc) {
+          return BidModel.fromMap(doc.data..putIfAbsent('\$id', () => doc.$id));
+        }));
+
+        if (response.documents.length < pageSize) break;
+        lastId = response.documents.last.$id;
+      }
+
+      return allDocs;
     } on AppwriteException {
       return [];
     }
@@ -709,7 +767,6 @@ class DatabaseService {
     required String captainId,
     required String viceCaptainId,
   }) async {
-    // Store selection data - can extend to a selections collection in future
     await updateRoomPlayer(
       roomId: roomId,
       userId: userId,

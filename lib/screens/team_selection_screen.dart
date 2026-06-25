@@ -130,7 +130,7 @@ class _TeamSelectionScreenState extends ConsumerState<TeamSelectionScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final room = ref.read(roomControllerProvider).value;
       if (room != null && _playersStream == null) {
-        _loadPlayers(room.roomId);
+        _loadPlayers(room.roomId, roomCode: room.roomCode);
       }
     });
   }
@@ -151,12 +151,16 @@ class _TeamSelectionScreenState extends ConsumerState<TeamSelectionScreen> {
     );
   }
 
-  void _loadPlayers(String roomId) {
+  void _loadPlayers(String roomId, {String? roomCode}) {
     final realtime = ref.read(realtimeServiceProvider);
     final database = ref.read(databaseServiceProvider);
+    // ✅ FIX: pass roomCode — roomPlayers documents store roomCode (not the
+    // room's $id) in their `roomId` field, so realtime updates never matched
+    // without this and the team grid never refreshed live for other players.
     _playersStream = realtime.subscribeToRoomPlayers(
       roomId,
       () => database.getRoomPlayers(roomId),
+      roomCode: roomCode,
     );
   }
 
@@ -231,7 +235,7 @@ class _TeamSelectionScreenState extends ConsumerState<TeamSelectionScreen> {
     }
 
     if (_playersStream == null) {
-      _loadPlayers(room.roomId);
+      _loadPlayers(room.roomId, roomCode: room.roomCode);
     }
 
     return Scaffold(

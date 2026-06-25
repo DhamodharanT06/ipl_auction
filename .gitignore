@@ -43,3 +43,12 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Environment and Configuration Files
+.env.appwrite
+.env.appwrite.local
+.env.local
+.env.*.local
+*.key
+*.pem
+config.json

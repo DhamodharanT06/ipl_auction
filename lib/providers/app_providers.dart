@@ -28,7 +28,11 @@ final authServiceProvider = Provider<AuthService>((ref) {
 
 final realtimeServiceProvider = Provider<RealtimeService>((ref) {
   final client = ref.watch(appwriteClientProvider);
-  final service = RealtimeService(client.realtime);
+  final db = ref.watch(databaseServiceProvider);
+  // ✅ FIX: RealtimeService now also takes DatabaseService so it can run a
+  // periodic HTTP poll as a fallback when the realtime WebSocket silently
+  // drops (the Appwrite Flutter SDK does not auto-reconnect on its own).
+  final service = RealtimeService(client.realtime, db);
   ref.onDispose(service.dispose);
   return service;
 });

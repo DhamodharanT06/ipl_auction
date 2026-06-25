@@ -1,5 +1,4 @@
 import 'package:appwrite/appwrite.dart';
-import 'package:flutter/foundation.dart';
 import 'package:ipl_auction_game/core/config/appwrite_env.dart';
 
 class AppwriteClientService {
@@ -7,12 +6,8 @@ class AppwriteClientService {
     client
       ..setEndpoint(AppwriteEnv.endpoint)
       ..setProject(AppwriteEnv.projectId);
-
-    // Self-signed certs are for local/self-hosted environments only.
-    // Enabling it on web can cause browser-side issues.
-    if (!kIsWeb) {
-      client.setSelfSigned(status: true);
-    }
+    // ✅ FIX: Removed setSelfSigned(true) — it disables SSL verification and
+    // causes Play Store rejection. Cloud Appwrite has a valid cert; not needed.
 
     account = Account(client);
     databases = Databases(client);

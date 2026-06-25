@@ -318,6 +318,32 @@ class AuctionState {
     };
   }
 
+  AuctionState copyWith({
+    String? id,
+    String? roomId,
+    int? currentPlayerIndex,
+    List<Map<String, dynamic>>? players,
+    int? currentBid,
+    String? currentBidder,
+    String? currentBidderTeam,
+    String? status,
+    int? countdownPhase,
+    DateTime? startedAt,
+  }) {
+    return AuctionState(
+      id: id ?? this.id,
+      roomId: roomId ?? this.roomId,
+      currentPlayerIndex: currentPlayerIndex ?? this.currentPlayerIndex,
+      players: players ?? this.players,
+      currentBid: currentBid ?? this.currentBid,
+      currentBidder: currentBidder ?? this.currentBidder,
+      currentBidderTeam: currentBidderTeam ?? this.currentBidderTeam,
+      status: status ?? this.status,
+      countdownPhase: countdownPhase ?? this.countdownPhase,
+      startedAt: startedAt ?? this.startedAt,
+    );
+  }
+
   Player get currentPlayer => Player.fromMap(players[currentPlayerIndex]);
   bool get hasMorePlayers => currentPlayerIndex < players.length - 1;
 

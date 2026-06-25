@@ -12,6 +12,6 @@ class AppwriteEnv {
   static const playersCollectionId = 'players';
   static const squadsCollectionId = 'squads';
 
-  static const bidFunctionId = 'place_bid';
-  static const timerFunctionId = 'auction_timer';
+  static const bidFunctionId = '6a0ecde000091d9604b6';
+  static const timerFunctionId = '66f84ada00007f1e7e3f';
 }
